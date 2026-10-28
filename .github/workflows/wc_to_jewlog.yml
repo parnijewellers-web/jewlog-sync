@@ -1,0 +1,43 @@
+name: WooCommerce to JwelLog sync
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"      # every 15 minutes (GitHub may run it less often)
+  workflow_dispatch:            # run by hand from the Actions tab
+    inputs:
+      dry_run:
+        description: "true = only show what would be created, false = really create"
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wc-to-jewlog
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python wc_to_jewlog.py
+        env:
+          JEWLOG_USER: ${{ secrets.JEWLOG_USER }}
+          JEWLOG_PASS: ${{ secrets.JEWLOG_PASS }}
+          WC_KEY: ${{ secrets.WC_KEY }}
+          WC_SECRET: ${{ secrets.WC_SECRET }}
+          # Scheduled runs stay in DRY RUN until you create the repository variable
+          # WC_TO_JEWLOG_LIVE = true (Settings > Secrets and variables > Actions > Variables).
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || (vars.WC_TO_JEWLOG_LIVE == 'true' && 'false' || 'true') }}
+          # Scheduled runs print totals only (public logs); manual runs print details.
+          QUIET: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
