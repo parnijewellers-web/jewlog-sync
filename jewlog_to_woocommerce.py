@@ -6,6 +6,8 @@ Every run:
   - UPDATE_PRICES=true: also update price if it changed (slower, 1 extra call per product)
   - SYNC_MODE=create: products missing from WooCommerce are created LIVE (NEW_STATUS=publish)
     unless they have no price or are inactive in JwelLog; those stay draft until a price appears
+  - products in the WooCommerce Trash are left alone: they are not created again.
+    To bring one back, restore it in WordPress (Products > Trash > Restore)
 DRY_RUN=true (default) only prints what it would do.
 
 Env vars: JEWLOG_USER, JEWLOG_PASS, WC_KEY, WC_SECRET
@@ -13,6 +15,7 @@ Optional: SYNC_MODE (stock|create), DRY_RUN (true|false), UPDATE_PRICES (true|fa
           PRICE_FIELD (customer_mrp|mrp), JEWLOG_BASE, WP_SITE
 """
 import os
+import re
 import sys
 import time
 import requests
@@ -26,7 +29,7 @@ UPDATE_PRICES = os.getenv("UPDATE_PRICES", "false").lower() == "true"
 NEW_STATUS = os.getenv("NEW_STATUS", "publish")      # "publish" = live, "draft" = hidden
 # QUIET=true: print only totals (no SKUs, names, prices or stock) - used on GitHub (public logs)
 QUIET = os.getenv("QUIET", "false").lower() == "true"
-stats = {"created": 0, "updated": 0, "failed": 0}
+stats = {"created": 0, "updated": 0, "in_trash": 0, "failed": 0}
 
 
 def log(msg):
@@ -92,6 +95,66 @@ def wc_by_sku(sku):
     return found[0] if found else None
 
 
+_trashed = None
+
+
+def trashed_skus():
+    """SKUs of products in the WooCommerce Trash (loaded once, only when needed).
+
+    The normal SKU lookup does not see them, but WooCommerce still keeps their SKUs
+    reserved and answers 400 if we try to create them again.
+    """
+    global _trashed
+    if _trashed is None:
+        found, page = set(), 1
+        while True:
+            r = requests.get(f"{WC_API}/products",
+                             params={"status": "trash", "per_page": 100, "page": page},
+                             auth=WC_AUTH, timeout=60)
+            r.raise_for_status()
+            rows = r.json()
+            found.update((x.get("sku") or "").strip().lower() for x in rows)
+            if len(rows) < 100:
+                break
+            page += 1
+        _trashed = found - {""}
+    return _trashed
+
+
+def error_code(e):
+    """Short reason from the server that is safe for the public GitHub logs.
+
+    Prints error codes and field names only. Never prints the server's message,
+    because that can contain a SKU.
+    """
+    try:
+        d = e.response.json()
+        code = str(d.get("code", ""))
+        if not re.fullmatch(r"[a-z_]{1,80}", code):
+            return ""
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        if "lookup table" in str(d.get("message", "")):
+            return f"{code} [SKU still reserved in lookup table]"
+        if isinstance(data.get("params"), dict):
+            fields = [k for k in data["params"] if re.fullmatch(r"[a-z_]{1,40}", k)]
+            return f"{code} [fields: {', '.join(fields)}]"
+        if code == "product_invalid_sku":
+            return f"{code} [{sku_holder(data.get('resource_id'))}]"
+        return code
+    except Exception:
+        return ""
+
+
+def sku_holder(pid):
+    """Say what kind of product already holds the SKU (type and status, not which one)."""
+    if not pid:
+        return "holder unknown"
+    r = requests.get(f"{WC_API}/products/{int(pid)}", auth=WC_AUTH, timeout=30)
+    if r.status_code != 200:
+        return f"holder could not be read, {r.status_code}"
+    return f"held by type={r.json().get('type')} status={r.json().get('status')}"
+
+
 _cats = None
 
 
@@ -154,11 +217,11 @@ def sync(p, token):
                 changes["categories"] = [{"id": cid}]
         if not changes:
             return
-        stats["updated"] += 1
         log(f"{tag}update {sku}: {changes}")
         if not DRY_RUN:
             requests.put(f"{WC_API}/products/{existing['id']}", json=changes,
                          auth=WC_AUTH, timeout=30).raise_for_status()
+        stats["updated"] += 1
         return
 
     if MODE != "create":
@@ -166,6 +229,10 @@ def sync(p, token):
         return
     if p.get("total") is None:      # blank "parent/template" rows in JwelLog
         log(f"skip (template row): {sku}")
+        return
+    if sku.lower() in trashed_skus():
+        stats["in_trash"] += 1
+        log(f"skip (in WooCommerce Trash): {sku}")
         return
 
     price = jewlog_price(token, p["id"])
@@ -185,10 +252,10 @@ def sync(p, token):
         body["categories"] = [{"id": cid}]
     if price > 0:
         body["regular_price"] = str(price)
-    stats["created"] += 1
     log(f"{tag}create {body['status']} {sku} ({body['name']}) price={price} stock={stock}")
     if not DRY_RUN:
         requests.post(f"{WC_API}/products", json=body, auth=WC_AUTH, timeout=30).raise_for_status()
+    stats["created"] += 1
 
 
 if __name__ == "__main__":
@@ -201,9 +268,10 @@ if __name__ == "__main__":
             stats["failed"] += 1
             if QUIET:
                 code = getattr(getattr(e, "response", None), "status_code", "")
-                print(f"a product failed ({type(e).__name__} {code})")
+                print(f"a product failed ({type(e).__name__} {code} {error_code(e)})")
             else:
                 print(f"failed {prod.get('sku')}: {e}")
-    print(f"done: created={stats['created']} updated={stats['updated']} failed={stats['failed']}")
+    print(f"done: created={stats['created']} updated={stats['updated']} "
+          f"in_trash={stats['in_trash']} failed={stats['failed']}")
     if stats["failed"]:
         sys.exit(1)      # marks the GitHub run as failed so you get an email
